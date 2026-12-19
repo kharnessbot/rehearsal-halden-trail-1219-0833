@@ -8,6 +8,9 @@ WARRANTY = 365  # R3
 LABEL = 800  # R5
 KEEP = Decimal("0.85")  # R7
 LIMIT = 25000  # R10
+HOLIDAY_START, HOLIDAY_END = (11, 15), (12, 31)  # R1
+HOLIDAY_FULL = 45  # R1
+LATE_FACTOR = Decimal("1.10")  # R2, R-AMT
 
 
 class Missing(Exception):
@@ -85,7 +88,6 @@ def handle(ctx):
                                summary=f'{rule} {action} {money} for {base}')
             approval = need(response, 'approval_id id request_id approvalId')
             ctx.put('approval:'+str(approval), plan)
-            ctx.act("helpdesk_note", base+":pending", ticket_id=tid, text=f"{rule} Awaiting approval for {action} of {money}.")
             return save(rule+' awaiting approval for '+money, 'deferred')
         if amount:
             result = ctx.act('payments_'+action, base+':'+action,
@@ -165,17 +167,20 @@ def handle(ctx):
             return ask('R-ASK','Which item would you like to return?')
         condition = facts.get('item_condition')
         defect = condition in ('defective','wrong_item','damaged_on_arrival')
-        if need(line,'final_sale is_final_sale finalSale final') and condition != 'defective':
+        if need(line,'final_sale is_final_sale finalSale final') and not defect:
             return finish('R4','Sorry, this final-sale item cannot be returned.')
         if condition == 'used':
             return finish("R-USED", "Thanks for reaching out. A team member will review your return because the item has been used.", "with_person")
         if not defect and condition != 'unused':
             return person('Unclear item condition.', 'R-ORDER')
-        age = ctx.days_since(need(order,'delivery_date delivered delivered_at delivered_on deliveryDate'))
+        delivery = ctx.date(need(order,'delivery_date delivered delivered_at delivered_on deliveryDate'))
+        age = ctx.days_since(delivery)
         if age < 0:
             return person('Delivery date is in the future.', 'R-ORDER')
         if age > (WARRANTY if defect else LATE):
-            return finish('R3' if defect else 'R2','Sorry, the return period for this item has ended.')
+            if defect:
+                return finish("R3", "Sorry, this item is outside our one-year defect warranty.")
+            return finish("R2", f"Sorry, we can’t accept this return because more than {LATE} days have passed since delivery. Our return window has closed.")
         children = parts(line)
         parent = {k:v for k,v in line.items() if v is not children}
         ids = 'line_id id order_line_id lineId item_id'
@@ -198,7 +203,8 @@ def handle(ctx):
                 return ask('R-ASK, R12','Which kit part would you like to return?')
             lid = f(child,*ids.split(),"part_id") or lid
         free = bool(defect or facts.get('is_our_error'))
-        late = not defect and age > FULL
+        holiday = HOLIDAY_START <= (delivery.month, delivery.day) <= HOLIDAY_END
+        late = not defect and age > (HOLIDAY_FULL if holiday else FULL)
         choice = facts.get('remedy_choice')
         rule = 'R3' if defect else 'R2' if late else 'R1'
         if child:
@@ -237,7 +243,10 @@ def handle(ctx):
             rule += ', R7'
         value = min(value,Decimal(int(remaining)*divisor))
         adjustment = int(need(order,'shipping_paid shipping shipping_amount shipping_fee original_shipping')) if free else -LABEL
-        amount = max(0,int(value//divisor)+adjustment)
+        value += adjustment * divisor
+        if late:
+            value *= LATE_FACTOR
+        amount = max(0, int(value // divisor))
         rule += ', R-AMT, R6, R5'
         if late and choice!='store_credit':
             offer = 'The exchange is out of stock. Would you like' if choice=='exchange' else 'Would you prefer an exchange or'
